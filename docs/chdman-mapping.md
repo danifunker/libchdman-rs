@@ -14,9 +14,9 @@ flags to the equivalent Rust API. For full detail on each module see
 | `chdman createraw`     | [`hd::create_from_reader`] with custom `HdCreateOptions` (no geometry) |
 | `chdman extractraw`    | [`hd::extract_to_path`] (no geometry round-trip needed) |
 | `chdman createdvd`     | [`dvd::create_from_iso`] / [`dvd::create_from_reader`] |
-| `chdman extractdvd`    | [`dvd::extract_to_iso`] / [`dvd::extract_to_writer`] |
+| `chdman extractdvd`    | [`dvd::extract_to_iso`] / [`dvd::extract_to_writer`] (each has a `_cancellable` variant) |
 | `chdman createcd`      | [`cd::create_from_cue`] / [`cd::create_from_iso`] |
-| `chdman extractcd`     | [`cd::extract_to_cue`] (multi-track) / [`cd::extract_to_iso`] (MODE1 only) |
+| `chdman extractcd`     | [`cd::extract_to_cue`] (multi-track) / [`cd::extract_to_iso`] (MODE1 only) / [`cd::extract_to_gdi`] (each has a `_cancellable` variant) |
 | `chdman extractcd` (streamed, no temp file) | [`cd::CdAudioReader`] (raw 2352-byte sectors == the `.bin`) / [`cd::CdCookedReader`] (cooked 2048-byte data) |
 | `chdman copy`          | [`copy::copy`]                                |
 | `chdman info`          | [`Chd::info`] returns a `ChdInfo` snapshot    |

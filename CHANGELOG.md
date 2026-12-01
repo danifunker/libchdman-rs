@@ -5,6 +5,29 @@ a patch counter (`0.<mame>.<N>`) — see the Versioning section of `RELEASING.md
 Releases before `0.288.10` are documented only in their GitHub Release
 notes and git history.
 
+## 0.289.7
+
+### Added
+
+- **Cancellable CD and DVD extracts.** `cd::extract_to_cue_cancellable`,
+  `cd::extract_to_iso_cancellable`, `cd::extract_to_gdi_cancellable`,
+  `dvd::extract_to_iso_cancellable` and `dvd::extract_to_writer_cancellable`
+  take a `cancel: &dyn Fn() -> bool`, as `hd::create_from_reader` does.
+  It is polled before the first sector and at least every 64 sectors
+  after; when it returns `true` the extract stops with
+  `ChdError::Cancelled`. The existing functions are unchanged wrappers
+  that never cancel, and their output is byte-identical.
+
+### Changed
+
+- **A failed or cancelled extract no longer leaves partial files.** The
+  CD and DVD file extracts remove the outputs they created (BIN and CUE,
+  ISO, GDI and its track files) on any error after creating them, so a
+  cut-short image can't pass for a good one. This applies to the
+  existing non-cancellable functions too: e.g. `dvd::extract_to_iso` on a
+  non-DVD CHD used to leave an empty ISO. `dvd::extract_to_writer*`
+  leave cleanup of the writer to the caller.
+
 ## 0.289.6
 
 ### Fixed

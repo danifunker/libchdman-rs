@@ -10,11 +10,10 @@
 //! GD-ROM index + per-track split files). `list_tracks` reports the TOC.
 
 use std::ffi::{CStr, CString};
-use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::streaming::run_compression;
+use crate::streaming::{run_compression, PartialOutputs, CANCEL_CHECK_SECTORS};
 use crate::{
     sys, Chd, ChdCompressor, ChdError, CompressionProgress, Result, CHD_CODEC_CD_FLAC,
     CHD_CODEC_CD_LZMA, CHD_CODEC_CD_ZLIB,
@@ -465,11 +464,31 @@ impl DiscLayout {
 ///
 /// Errors with [`ChdError::NotCdMedia`] if `chd_path` isn't a CD/GD-ROM
 /// CHD (e.g. a hard-disk or DVD image).
+///
+/// Equivalent to [`extract_to_cue_cancellable`] with a `cancel` that never
+/// fires.
 pub fn extract_to_cue(
     chd_path: &Path,
     cue_path: &Path,
     bin_path: &Path,
     progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    extract_to_cue_cancellable(chd_path, cue_path, bin_path, progress, &|| false)
+}
+
+/// [`extract_to_cue`] with cancellation.
+///
+/// `cancel` is polled before the first sector and then every 64 sectors;
+/// when it returns true the extract stops and returns
+/// [`ChdError::Cancelled`]. On cancellation, or on any error after the
+/// outputs were created, both the BIN and the CUE are removed, so a
+/// cut-short image is never left behind looking complete.
+pub fn extract_to_cue_cancellable(
+    chd_path: &Path,
+    cue_path: &Path,
+    bin_path: &Path,
+    progress: &mut dyn FnMut(u64),
+    cancel: &dyn Fn() -> bool,
 ) -> Result<()> {
     let chd = Chd::open(chd_path.to_str().ok_or(ChdError::InvalidFile)?, false, None)?;
     let raw_chd = chd.raw_ptr();
@@ -483,10 +502,12 @@ pub fn extract_to_cue(
     let layout = DiscLayout::read(cdrom)?;
     let tracks = &layout.tracks;
 
-    // Open both outputs up front — easier cleanup if one fails.
-    let bin_file = File::create(bin_path).map_err(|_| ChdError::InvalidFile)?;
+    // Open both outputs up front. `outputs` is declared before the
+    // writers so they close before it removes the files on failure.
+    let mut outputs = PartialOutputs::new();
+    let bin_file = outputs.create(bin_path)?;
     let mut bin_writer = BufWriter::with_capacity(64 * 1024, bin_file);
-    let cue_file = File::create(cue_path).map_err(|_| ChdError::InvalidFile)?;
+    let cue_file = outputs.create(cue_path)?;
     let mut cue_writer = BufWriter::new(cue_file);
 
     let bin_filename = bin_path
@@ -497,6 +518,7 @@ pub fn extract_to_cue(
 
     let mut sector = vec![0u8; RAW_SECTOR_SIZE];
     let mut written: u64 = 0;
+    let mut frames_done: u64 = 0;
     let mut frame_offset: u32 = 0;
 
     for (tracknum, &t) in tracks.iter().enumerate() {
@@ -543,6 +565,10 @@ pub fn extract_to_cue(
         // for CUE BINARY; chdman does this unconditionally for MODE_CUEBIN
         // (chdman.cpp:2988).
         for frame in 0..layout.emitted_frames(tracknum) {
+            if frames_done % CANCEL_CHECK_SECTORS == 0 && cancel() {
+                return Err(ChdError::Cancelled);
+            }
+            frames_done += 1;
             let bytes_to_write = layout.read_frame(cdrom, tracknum, frame, &mut sector, true)?;
             bin_writer
                 .write_all(&sector[..bytes_to_write])
@@ -556,6 +582,9 @@ pub fn extract_to_cue(
 
     bin_writer.flush().map_err(|_| ChdError::InvalidFile)?;
     cue_writer.flush().map_err(|_| ChdError::InvalidFile)?;
+    drop(bin_writer);
+    drop(cue_writer);
+    outputs.keep();
     Ok(())
 }
 
@@ -565,10 +594,28 @@ pub fn extract_to_cue(
 /// single track is not MODE1 / MODE1_RAW. For multi-track or
 /// audio-bearing CHDs use [`extract_to_cue`]. Errors with
 /// [`ChdError::NotCdMedia`] if `chd_path` isn't a CD/GD-ROM CHD at all.
+///
+/// Equivalent to [`extract_to_iso_cancellable`] with a `cancel` that never
+/// fires.
 pub fn extract_to_iso(
     chd_path: &Path,
     iso_path: &Path,
     progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    extract_to_iso_cancellable(chd_path, iso_path, progress, &|| false)
+}
+
+/// [`extract_to_iso`] with cancellation.
+///
+/// `cancel` is polled before the first sector and then every 64 sectors;
+/// when it returns true the extract stops and returns
+/// [`ChdError::Cancelled`]. On cancellation, or on any error after the
+/// ISO was created, the partial ISO is removed.
+pub fn extract_to_iso_cancellable(
+    chd_path: &Path,
+    iso_path: &Path,
+    progress: &mut dyn FnMut(u64),
+    cancel: &dyn Fn() -> bool,
 ) -> Result<()> {
     let chd = Chd::open(chd_path.to_str().ok_or(ChdError::InvalidFile)?, false, None)?;
     let tracks = list_tracks(&chd)?;
@@ -591,7 +638,8 @@ pub fn extract_to_iso(
     // track carrying a PREGAP has `logframeofs > physframeofs` and the
     // logical start would walk past the stored frames. See `extract_to_cue`.
     let track_start = unsafe { sys::chd_shim_cdrom_get_track_start_phys(cdrom, 0) };
-    let f = File::create(iso_path).map_err(|_| ChdError::InvalidFile)?;
+    let mut outputs = PartialOutputs::new();
+    let f = outputs.create(iso_path)?;
     let mut writer = BufWriter::with_capacity(64 * 1024, f);
 
     // Datatype CD_TRACK_MODE1 (= 0) tells MAME to extract 2048 user
@@ -601,6 +649,9 @@ pub fn extract_to_iso(
     let mut sector = vec![0u8; COOKED_MODE1_SIZE];
     let mut written: u64 = 0;
     for f_idx in 0..track.frames {
+        if u64::from(f_idx) % CANCEL_CHECK_SECTORS == 0 && cancel() {
+            return Err(ChdError::Cancelled);
+        }
         let ok = unsafe {
             sys::chd_shim_cdrom_read_data(
                 cdrom,
@@ -620,6 +671,8 @@ pub fn extract_to_iso(
         progress(written);
     }
     writer.flush().map_err(|_| ChdError::InvalidFile)?;
+    drop(writer);
+    outputs.keep();
     Ok(())
 }
 
@@ -644,10 +697,29 @@ pub fn extract_to_iso(
 ///
 /// Errors with [`ChdError::NotCdMedia`] if `chd_path` isn't a CD/GD-ROM
 /// CHD (e.g. a hard-disk or DVD image).
+///
+/// Equivalent to [`extract_to_gdi_cancellable`] with a `cancel` that never
+/// fires.
 pub fn extract_to_gdi(
     chd_path: &Path,
     gdi_path: &Path,
     progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    extract_to_gdi_cancellable(chd_path, gdi_path, progress, &|| false)
+}
+
+/// [`extract_to_gdi`] with cancellation.
+///
+/// `cancel` is polled before the first sector and then every 64 sectors;
+/// when it returns true the extract stops and returns
+/// [`ChdError::Cancelled`]. On cancellation, or on any error after the
+/// outputs were created, the `.gdi` and every track file this call
+/// created are removed.
+pub fn extract_to_gdi_cancellable(
+    chd_path: &Path,
+    gdi_path: &Path,
+    progress: &mut dyn FnMut(u64),
+    cancel: &dyn Fn() -> bool,
 ) -> Result<()> {
     let chd = Chd::open(chd_path.to_str().ok_or(ChdError::InvalidFile)?, false, None)?;
     let raw_chd = chd.raw_ptr();
@@ -668,12 +740,14 @@ pub fn extract_to_gdi(
         .ok_or(ChdError::InvalidFile)?;
     let dir = gdi_path.parent().unwrap_or_else(|| Path::new("."));
 
-    let gdi_file = File::create(gdi_path).map_err(|_| ChdError::InvalidFile)?;
+    let mut outputs = PartialOutputs::new();
+    let gdi_file = outputs.create(gdi_path)?;
     let mut gdi_writer = BufWriter::new(gdi_file);
     writeln!(gdi_writer, "{}", n_tracks).map_err(|_| ChdError::InvalidFile)?;
 
     let mut sector = vec![0u8; RAW_SECTOR_SIZE];
     let mut written: u64 = 0;
+    let mut frames_done: u64 = 0;
     // GDI LBA: accumulates across tracks (chdman never resets discoffs in
     // MODE_GDI). This is the per-track frame offset written to the index.
     let mut disc_offs: u32 = 0;
@@ -705,12 +779,16 @@ pub fn extract_to_gdi(
         )
         .map_err(|_| ChdError::InvalidFile)?;
 
-        let track_file = File::create(&track_path).map_err(|_| ChdError::InvalidFile)?;
+        let track_file = outputs.create(&track_path)?;
         let mut track_writer = BufWriter::with_capacity(64 * 1024, track_file);
 
         // Same frame mapping as `extract_to_cue` (see `DiscLayout`). Audio
         // in GDI + CHD v5+ is stored big-endian; swap to LE.
         for frame in 0..layout.emitted_frames(tracknum) {
+            if frames_done % CANCEL_CHECK_SECTORS == 0 && cancel() {
+                return Err(ChdError::Cancelled);
+            }
+            frames_done += 1;
             let bytes = layout.read_frame(cdrom, tracknum, frame, &mut sector, version > 4)?;
             track_writer
                 .write_all(&sector[..bytes])
@@ -723,6 +801,8 @@ pub fn extract_to_gdi(
         disc_offs = disc_offs.wrapping_add(t.padframes);
     }
     gdi_writer.flush().map_err(|_| ChdError::InvalidFile)?;
+    drop(gdi_writer);
+    outputs.keep();
     Ok(())
 }
 
