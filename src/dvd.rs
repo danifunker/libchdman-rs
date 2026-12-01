@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::enhancements::metadata::tags::DVD_METADATA_TAG;
-use crate::streaming::{run_compression, StreamingSource};
+use crate::streaming::{run_compression, PartialOutputs, StreamingSource, CANCEL_CHECK_SECTORS};
 use crate::{
     sys, Chd, ChdCompressor, ChdError, CompressionProgress, Result, CHD_CODEC_FLAC, CHD_CODEC_HUFF,
     CHD_CODEC_LZMA, CHD_CODEC_ZLIB,
@@ -135,10 +135,33 @@ pub fn create_from_iso(
 /// Stream a DVD CHD's logical bytes back out. Rejects CHDs that lack
 /// the `DVD ` metadata tag — for HD/raw CHDs use `hd::extract_to_writer`
 /// and for CDs use `cd::extract_to_*`.
+///
+/// Equivalent to [`extract_to_writer_cancellable`] with a `cancel` that
+/// never fires.
 pub fn extract_to_writer<W: Write>(
+    chd_path: &Path,
+    writer: W,
+    progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    extract_to_writer_cancellable(chd_path, writer, progress, &|| false)
+}
+
+/// [`extract_to_writer`] with cancellation.
+///
+/// `cancel` is polled before each hunk read (a DVD hunk is 2 sectors by
+/// default); when it returns true the extract stops and returns
+/// [`ChdError::Cancelled`].
+///
+/// **Cleanup is the caller's job.** On cancellation or error `writer`
+/// has received a prefix of the image; this function cannot know what it
+/// writes to, so it leaves that partial output alone. Discard it (delete
+/// the file, drop the buffer) when this returns `Err`.
+/// [`extract_to_iso_cancellable`] does that for you for a file path.
+pub fn extract_to_writer_cancellable<W: Write>(
     chd_path: &Path,
     mut writer: W,
     progress: &mut dyn FnMut(u64),
+    cancel: &dyn Fn() -> bool,
 ) -> Result<()> {
     let chd = Chd::open(chd_path.to_str().ok_or(ChdError::InvalidFile)?, false, None)?;
     let info = chd.info()?;
@@ -147,10 +170,20 @@ pub fn extract_to_writer<W: Write>(
     }
     let total = chd.logical_bytes();
     let hunk = chd.hunk_bytes() as usize;
+    // Poll at least every CANCEL_CHECK_SECTORS sectors, and at least once
+    // per hunk.
+    let check_bytes = std::cmp::max(
+        hunk as u64,
+        CANCEL_CHECK_SECTORS * u64::from(DVD_SECTOR_SIZE),
+    );
+    let check_bytes = check_bytes - check_bytes % hunk as u64;
     let mut buf = vec![0u8; hunk];
     let mut written: u64 = 0;
     let mut offset: u64 = 0;
     while offset < total {
+        if offset % check_bytes == 0 && cancel() {
+            return Err(ChdError::Cancelled);
+        }
         let chunk = std::cmp::min(hunk as u64, total - offset) as usize;
         chd.read_bytes(offset, &mut buf[..chunk])?;
         writer
@@ -164,11 +197,31 @@ pub fn extract_to_writer<W: Write>(
 }
 
 /// File-output convenience for [`extract_to_writer`].
+///
+/// Equivalent to [`extract_to_iso_cancellable`] with a `cancel` that never
+/// fires.
 pub fn extract_to_iso(
     chd_path: &Path,
     iso_path: &Path,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
-    let f = File::create(iso_path).map_err(|_| ChdError::InvalidFile)?;
-    extract_to_writer(chd_path, f, progress)
+    extract_to_iso_cancellable(chd_path, iso_path, progress, &|| false)
+}
+
+/// File-output convenience for [`extract_to_writer_cancellable`].
+///
+/// On cancellation ([`ChdError::Cancelled`]), or on any error after the
+/// ISO was created, the partial ISO is removed.
+pub fn extract_to_iso_cancellable(
+    chd_path: &Path,
+    iso_path: &Path,
+    progress: &mut dyn FnMut(u64),
+    cancel: &dyn Fn() -> bool,
+) -> Result<()> {
+    let mut outputs = PartialOutputs::new();
+    let f = outputs.create(iso_path)?;
+    extract_to_writer_cancellable(chd_path, &f, progress, cancel)?;
+    drop(f);
+    outputs.keep();
+    Ok(())
 }

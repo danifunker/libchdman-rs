@@ -15,9 +15,9 @@
 //! caller's `cancel` predicate between iterations, and on cancellation
 //! drops the compressor and unlinks the partial output file.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{ChdCompressor, ChdDataHandler, ChdError, CompressStep, CompressionProgress, Result};
 
@@ -142,6 +142,51 @@ pub(crate) fn run_compression(
         return Err(ChdError::Cancelled);
     }
     Ok(())
+}
+
+/// How many sectors an extract loop may process between `cancel()` polls.
+pub(crate) const CANCEL_CHECK_SECTORS: u64 = 64;
+
+/// Output files an extract call has created, removed on drop unless
+/// [`PartialOutputs::keep`] is called.
+///
+/// Declare it *before* the writers that wrap its files: locals drop in
+/// reverse order, so the writers close their handles first and the
+/// removal then works on Windows too.
+pub(crate) struct PartialOutputs {
+    paths: Vec<PathBuf>,
+    keep: bool,
+}
+
+impl PartialOutputs {
+    pub(crate) fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            keep: false,
+        }
+    }
+
+    /// `File::create` the path and remember it for cleanup.
+    pub(crate) fn create(&mut self, path: &Path) -> Result<File> {
+        let f = File::create(path).map_err(|_| ChdError::InvalidFile)?;
+        self.paths.push(path.to_path_buf());
+        Ok(f)
+    }
+
+    /// The extract finished: leave every output in place.
+    pub(crate) fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PartialOutputs {
+    fn drop(&mut self) {
+        if !self.keep {
+            for p in &self.paths {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -186,6 +186,33 @@ BIN. Raw (2352-byte) data tracks read as their raw sectors; a cooked
 `Read + Seek`. Reads take `&mut self`, so wrap it in a `Mutex` to share it
 with a playback thread.
 
+### Cancelling a CD or DVD extract
+
+`cd::extract_to_cue`, `cd::extract_to_iso`, `cd::extract_to_gdi`,
+`dvd::extract_to_iso` and `dvd::extract_to_writer` each have a
+`_cancellable` variant that takes a `cancel: &dyn Fn() -> bool`, polled at
+least every 64 sectors. When it returns `true` the extract stops with
+`ChdError::Cancelled` and removes the partial files it created, so a
+cut-short image is never left looking complete. (The writer variant can't
+know what its writer is, so discarding that output is up to you.)
+
+```rust
+use std::sync::atomic::{AtomicBool, Ordering};
+use libchdman_rs::{cd, ChdError};
+
+let stop = AtomicBool::new(false); // set from your Cancel button
+match cd::extract_to_cue_cancellable(
+    "game.chd".as_ref(),
+    "game.cue".as_ref(),
+    "game.bin".as_ref(),
+    &mut |bytes| println!("{bytes} bytes"),
+    &|| stop.load(Ordering::Relaxed),
+) {
+    Err(ChdError::Cancelled) => println!("cancelled; no files left behind"),
+    other => other?,
+}
+```
+
 ### Runtime hard-disk writes (MAME-style)
 
 `HdImage` is a block-device view over a hard-disk CHD — the same surface

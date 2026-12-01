@@ -24,6 +24,13 @@ All four implemented modules share a single calling convention:
   `&dyn Fn() -> bool` cancel predicate.
 - An `extract_to_*` function that takes the source CHD `&Path`, the
   destination, and a `&mut dyn FnMut(u64)` byte-progress callback.
+  CD and DVD extracts also have an `extract_to_*_cancellable` variant
+  that adds the same `&dyn Fn() -> bool` cancel predicate (polled at
+  least every 64 sectors); on cancel, or on any error, the partial
+  outputs that call created (BIN and CUE, ISO, GDI and its track files)
+  are removed and `ChdError::Cancelled` is returned.
+  `dvd::extract_to_writer_cancellable` leaves cleanup of its writer to
+  the caller.
 
 The progress callback is invoked at hunk boundaries during creation
 and at hunk boundaries (or per-frame, for CD extraction) during
